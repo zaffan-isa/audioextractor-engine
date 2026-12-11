@@ -1,17 +1,20 @@
 import asyncio
+import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import time
 import uuid
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal, Optional
 from urllib.parse import quote, urlparse
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -30,17 +33,90 @@ DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_HISTORY_ITEMS = 50
 FILE_TTL_SECONDS = 48 * 3600  # 48 hours
+MAX_CONCURRENT_JOBS = 6
+MAX_FILESIZE_BYTES = 250 * 1024 * 1024  # 250 MB
+MAX_DURATION_SECONDS = 2 * 3600  # 2 hours
+RATE_LIMIT_WINDOW_SEC = 600  # 10 minutes
+RATE_LIMIT_EXTRACT_MAX = 15
+RATE_LIMIT_PROBE_MAX = 60
 
-app = FastAPI(title="AudioExtractor iOS Audio Extractor", version="1.0.0")
+IS_CLOUD = bool(os.environ.get("RENDER") or os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("FLY_APP_NAME"))
+API_KEY = (os.environ.get("API_KEY") or "").strip()
+
+DEFAULT_ORIGINS = [
+    "https://audioextractor-pwa.pages.dev",
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+]
+_env_origins = os.environ.get("ALLOWED_ORIGINS", "").strip()
+ALLOWED_ORIGINS = (
+    [o.strip().rstrip("/") for o in _env_origins.split(",") if o.strip()]
+    if _env_origins
+    else DEFAULT_ORIGINS
+)
+
+app = FastAPI(
+    title="AudioExtractor Engine",
+    version="1.1.0",
+    docs_url=None if IS_CLOUD else "/docs",
+    redoc_url=None,
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"^https://[a-z0-9-]+\.audioextractor-pwa\.pages\.dev$",
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
 
 executor = ThreadPoolExecutor(max_workers=3)
 jobs: dict[str, dict] = {}
+rate_buckets: dict[str, deque] = defaultdict(deque)
+
+
+def get_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def check_rate_limit(request: Request, bucket: str, max_hits: int) -> None:
+    key = f"{bucket}:{get_client_ip(request)}"
+    now = time.time()
+    q = rate_buckets[key]
+    while q and now - q[0] > RATE_LIMIT_WINDOW_SEC:
+        q.popleft()
+    if len(q) >= max_hits:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please wait a few minutes and try again.",
+        )
+    q.append(now)
+
+
+def require_api_key(
+    x_api_key: Optional[str] = Header(default=None),
+    key: Optional[str] = Query(default=None),
+) -> None:
+    if not API_KEY:
+        return
+    provided = (x_api_key or key or "").strip()
+    if not provided or not secrets.compare_digest(provided, API_KEY):
+        raise HTTPException(status_code=401, detail="Invalid or missing Access PIN.")
 
 
 def find_ffmpeg() -> Optional[str]:
@@ -59,7 +135,6 @@ def find_ffmpeg() -> Optional[str]:
         if path.is_file():
             return str(path)
 
-    # Search WinGet packages folder for Gyan.FFmpeg / BtbN.FFmpeg
     winget_pkgs = home / "AppData/Local/Microsoft/WinGet/Packages"
     if winget_pkgs.is_dir():
         for exe in winget_pkgs.glob("*FFmpeg*/**/bin/ffmpeg.exe"):
@@ -70,7 +145,6 @@ def find_ffmpeg() -> Optional[str]:
 
 
 def get_lan_ip() -> str:
-    """Return local Wi-Fi/LAN IP address so an iPhone on the same network can connect."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
@@ -87,15 +161,97 @@ def sanitize_filename(name: str, max_len: int = 80) -> str:
     return cleaned[:max_len].strip()
 
 
+def sanitize_error(msg: str) -> str:
+    msg = re.sub(r"\x1b\[[0-9;]*m", "", msg or "")
+    # Strip internal filesystem paths if any appear in error output
+    msg = re.sub(r"(/[a-zA-Z0-9._-]+){2,}", "[path]", msg)
+    msg = re.sub(r"[A-Za-z]:\\[^\s]+", "[path]", msg)
+    return msg[:300] or "Extraction failed. Please check the link and try again."
+
+
+def _is_ip_public(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return ip.is_global and not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
 def validate_url(url: str) -> str:
+    """Validate URL syntax and block SSRF to private/loopback/link-local addresses."""
     url = (url or "").strip()
+    if len(url) > 2048:
+        raise HTTPException(status_code=400, detail="URL is too long.")
+
     parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise HTTPException(
             status_code=400,
             detail="Please enter a valid http:// or https:// video link.",
         )
+
+    if parsed.username or parsed.password:
+        raise HTTPException(
+            status_code=400,
+            detail="URLs with embedded credentials are not allowed.",
+        )
+
+    host = parsed.hostname.lower().rstrip(".")
+    if host in ("localhost", "ip6-localhost", "ip6-loopback") or host.endswith((".local", ".internal", ".localhost")):
+        raise HTTPException(
+            status_code=400,
+            detail="Local or private network URLs are not permitted.",
+        )
+
+    # Direct IP literal check
+    try:
+        ipaddress.ip_address(host)
+        if not _is_ip_public(host):
+            raise HTTPException(
+                status_code=400,
+                detail="Private or reserved IP addresses are not permitted.",
+            )
+        return url
+    except ValueError:
+        pass
+
+    # DNS resolution check to prevent SSRF via private-IP hostnames
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not resolve that domain name.",
+        )
+
+    if not infos:
+        raise HTTPException(status_code=400, detail="Could not resolve that domain name.")
+
+    for family, _, _, _, sockaddr in infos:
+        ip_str = sockaddr[0]
+        if not _is_ip_public(ip_str):
+            raise HTTPException(
+                status_code=400,
+                detail="Private or internal network destinations are not permitted.",
+            )
+
     return url
+
+
+def _duration_filter(info: dict, *, incomplete: bool = False) -> Optional[str]:
+    if info.get("is_live"):
+        return "Live streams are not supported for audio extraction."
+    dur = info.get("duration")
+    if dur and dur > MAX_DURATION_SECONDS:
+        return f"Video exceeds the {MAX_DURATION_SECONDS // 3600}-hour maximum duration."
+    return None
 
 
 def load_history() -> None:
@@ -166,11 +322,11 @@ def public_job(job: dict) -> dict:
 
 
 class ProbeRequest(BaseModel):
-    url: str
+    url: str = Field(..., max_length=2048)
 
 
 class ExtractRequest(BaseModel):
-    url: str
+    url: str = Field(..., max_length=2048)
     format: Literal["mp3", "m4a"] = "mp3"
     bitrate: Literal["128", "192", "320"] = Field(default="192")
 
@@ -185,6 +341,7 @@ def _probe_sync(url: str) -> dict:
         "skip_download": True,
         "extract_flat": False,
         "socket_timeout": 20,
+        "allowed_extractors": ["default", "-generic:impersonate"],
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -210,7 +367,7 @@ def _extract_sync(job_id: str) -> None:
 
         ffmpeg_path = find_ffmpeg()
         if not ffmpeg_path:
-            raise RuntimeError("FFmpeg was not found on the server. Please install FFmpeg and restart.")
+            raise RuntimeError("FFmpeg was not found on the server.")
 
         ffmpeg_dir = str(Path(ffmpeg_path).parent)
         job["status"] = "processing"
@@ -247,6 +404,8 @@ def _extract_sync(job_id: str) -> None:
             "no_warnings": True,
             "outtmpl": out_template,
             "ffmpeg_location": ffmpeg_dir,
+            "max_filesize": MAX_FILESIZE_BYTES,
+            "match_filter": _duration_filter,
             "progress_hooks": [progress_hook],
             "postprocessor_hooks": [postprocessor_hook],
             "socket_timeout": 30,
@@ -270,7 +429,6 @@ def _extract_sync(job_id: str) -> None:
 
         expected_file = DOWNLOADS_DIR / f"{job_id}.{job['format']}"
         if not expected_file.is_file():
-            # Fallback search if extension differed
             matches = [
                 p for p in DOWNLOADS_DIR.glob(f"{job_id}.*")
                 if p.suffix.lower() in (".mp3", ".m4a", ".aac", ".opus", ".wav")
@@ -299,10 +457,7 @@ def _extract_sync(job_id: str) -> None:
     except Exception as exc:
         job["status"] = "error"
         job["stage"] = "Failed"
-        msg = str(exc)
-        # Strip ANSI escape codes from yt-dlp errors
-        msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)
-        job["error"] = msg or "Extraction failed. Please check the link and try again."
+        job["error"] = sanitize_error(str(exc))
 
 
 @app.on_event("startup")
@@ -314,33 +469,44 @@ def on_startup() -> None:
 @app.get("/api/health")
 async def health():
     ffmpeg_path = find_ffmpeg()
-    lan_ip = get_lan_ip()
-    port = int(os.environ.get("PORT", "8000"))
-    return {
+    payload = {
         "ok": bool(yt_dlp and ffmpeg_path),
         "yt_dlp": bool(yt_dlp),
         "ffmpeg": bool(ffmpeg_path),
-        "lan_ip": lan_ip,
-        "lan_url": f"http://{lan_ip}:{port}",
+        "auth_required": bool(API_KEY),
     }
+    if not IS_CLOUD:
+        lan_ip = get_lan_ip()
+        port = int(os.environ.get("PORT", "8000"))
+        payload["lan_ip"] = lan_ip
+        payload["lan_url"] = f"http://{lan_ip}:{port}"
+    return payload
 
 
-@app.post("/api/probe")
-async def probe(req: ProbeRequest):
+@app.post("/api/probe", dependencies=[Depends(require_api_key)])
+async def probe(req: ProbeRequest, request: Request):
+    check_rate_limit(request, "probe", RATE_LIMIT_PROBE_MAX)
     url = validate_url(req.url)
     loop = asyncio.get_running_loop()
     try:
         data = await loop.run_in_executor(executor, _probe_sync, url)
         return data
     except Exception as exc:
-        msg = re.sub(r"\x1b\[[0-9;]*m", "", str(exc))
-        raise HTTPException(status_code=422, detail=msg)
+        raise HTTPException(status_code=422, detail=sanitize_error(str(exc)))
 
 
-@app.post("/api/extract")
-async def extract(req: ExtractRequest):
+@app.post("/api/extract", dependencies=[Depends(require_api_key)])
+async def extract(req: ExtractRequest, request: Request):
+    check_rate_limit(request, "extract", RATE_LIMIT_EXTRACT_MAX)
     url = validate_url(req.url)
     cleanup_old_files()
+
+    active_count = sum(1 for j in jobs.values() if j.get("status") in ("queued", "processing"))
+    if active_count >= MAX_CONCURRENT_JOBS:
+        raise HTTPException(
+            status_code=429,
+            detail="Server is busy with other extractions. Please try again in a moment.",
+        )
 
     job_id = uuid.uuid4().hex[:12]
     jobs[job_id] = {
@@ -368,8 +534,10 @@ async def extract(req: ExtractRequest):
     return public_job(jobs[job_id])
 
 
-@app.get("/api/jobs/{job_id}")
+@app.get("/api/jobs/{job_id}", dependencies=[Depends(require_api_key)])
 async def get_job(job_id: str):
+    if not re.fullmatch(r"[a-f0-9]{12}", job_id):
+        raise HTTPException(status_code=400, detail="Invalid job ID.")
     job = jobs.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
@@ -377,23 +545,25 @@ async def get_job(job_id: str):
 
 
 def _get_ready_file(job_id: str) -> tuple[dict, Path]:
+    if not re.fullmatch(r"[a-f0-9]{12}", job_id):
+        raise HTTPException(status_code=400, detail="Invalid job ID.")
     job = jobs.get(job_id)
     if not job or job.get("status") != "ready":
         raise HTTPException(status_code=404, detail="Audio file is not ready.")
-    path = Path(job["file_path"])
-    if not path.is_file():
+    path = Path(job["file_path"]).resolve()
+    if DOWNLOADS_DIR.resolve() not in path.parents or not path.is_file():
         raise HTTPException(status_code=404, detail="Audio file no longer exists on server.")
     return job, path
 
 
-@app.get("/api/jobs/{job_id}/stream")
+@app.get("/api/jobs/{job_id}/stream", dependencies=[Depends(require_api_key)])
 async def stream_audio(job_id: str):
     job, path = _get_ready_file(job_id)
     media_type = "audio/mpeg" if path.suffix.lower() == ".mp3" else "audio/mp4"
     return FileResponse(path, media_type=media_type)
 
 
-@app.get("/api/jobs/{job_id}/download")
+@app.get("/api/jobs/{job_id}/download", dependencies=[Depends(require_api_key)])
 async def download_audio(job_id: str):
     job, path = _get_ready_file(job_id)
     media_type = "audio/mpeg" if path.suffix.lower() == ".mp3" else "audio/mp4"
@@ -406,7 +576,7 @@ async def download_audio(job_id: str):
     return FileResponse(path, media_type=media_type, headers=headers)
 
 
-@app.get("/api/history")
+@app.get("/api/history", dependencies=[Depends(require_api_key)])
 async def get_history():
     cleanup_old_files()
     items = [
@@ -418,17 +588,21 @@ async def get_history():
     return {"items": items}
 
 
-@app.delete("/api/jobs/{job_id}")
+@app.delete("/api/jobs/{job_id}", dependencies=[Depends(require_api_key)])
 async def delete_job(job_id: str):
+    if not re.fullmatch(r"[a-f0-9]{12}", job_id):
+        raise HTTPException(status_code=400, detail="Invalid job ID.")
     job = jobs.pop(job_id, None)
     if not job:
         raise HTTPException(status_code=404, detail="Track not found.")
     fp = job.get("file_path")
-    if fp and Path(fp).is_file():
-        try:
-            Path(fp).unlink()
-        except OSError:
-            pass
+    if fp:
+        path = Path(fp).resolve()
+        if DOWNLOADS_DIR.resolve() in path.parents and path.is_file():
+            try:
+                path.unlink()
+            except OSError:
+                pass
     save_history()
     return JSONResponse({"deleted": True, "id": job_id})
 
